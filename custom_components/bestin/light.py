@@ -8,11 +8,10 @@ from homeassistant.components.light import (
     ColorMode,
     DOMAIN as LIGHT_DOMAIN,
     LightEntity,
-    COLOR_MODE_BRIGHTNESS,
-    COLOR_MODE_COLOR_TEMP,
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
 )
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_ON, STATE_OFF, ATTR_STATE
 from homeassistant.core import callback, HomeAssistant
@@ -20,6 +19,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import CONF_VERSION, NEW_LIGHT
+from .const import LOGGER
 from .device import BestinDevice
 from .hub import BestinHub
 
@@ -38,11 +38,22 @@ async def async_setup_entry(
         if devices is None:
             devices = hub.api.get_devices_from_domain(LIGHT_DOMAIN)
 
+        LOGGER.debug(
+            "async_add_light: incoming=%s existing=%s",
+            [getattr(device, "unique_id", None) for device in devices],
+            list(hub.entity_groups[LIGHT_DOMAIN]),
+        )
+
         entities = [
             BestinLight(device, hub) 
             for device in devices 
             if device.unique_id not in hub.entity_groups[LIGHT_DOMAIN]
         ]
+
+        LOGGER.debug(
+            "async_add_light: create=%s",
+            [entity.unique_id for entity in entities],
+        )
         
         if entities:
             async_add_entities(entities)
@@ -96,8 +107,8 @@ class BestinLight(BestinDevice, LightEntity):
     
     def state_parse(self, state: dict) -> bool:
         """State parse for smartlight."""
-        brightness = state[COLOR_MODE_BRIGHTNESS]
-        color_temp = state[COLOR_MODE_COLOR_TEMP]
+        brightness = state[ColorMode.BRIGHTNESS]
+        color_temp = state[ColorMode.COLOR_TEMP]
 
         if brightness:
             self._color_mode = ColorMode.BRIGHTNESS
@@ -160,13 +171,13 @@ class BestinLight(BestinDevice, LightEntity):
     @property
     def brightness(self) -> Optional[int]:
         """Return the current brightness."""
-        brightness_value = self._device_info.state[COLOR_MODE_BRIGHTNESS]
+        brightness_value = self._device_info.state[ColorMode.BRIGHTNESS]
         return self.convert_brightness(brightness_value)
     
     @property
     def color_temp_kelvin(self) -> Optional[int]:
         """The current color temperature in Kelvin."""
-        color_temp_value = self._device_info.state[COLOR_MODE_COLOR_TEMP]
+        color_temp_value = self._device_info.state[ColorMode.COLOR_TEMP]
         return self.convert_color_temp(color_temp_value)
 
     @property
@@ -187,10 +198,10 @@ class BestinLight(BestinDevice, LightEntity):
         command_kwargs = {}
         if brightness:
             brightness = self.convert_brightness(brightness, reverse=True)
-            command_kwargs[COLOR_MODE_BRIGHTNESS] = brightness
+            command_kwargs[ColorMode.BRIGHTNESS] = brightness
         if color_temp:
             color_temp = self.convert_color_temp(color_temp, reverse=True)
-            command_kwargs[COLOR_MODE_COLOR_TEMP] = color_temp
+            command_kwargs[ColorMode.COLOR_TEMP] = color_temp
 
         if self._version_exists:
             light_command = self.set_light_command(STATE_ON, brightness, color_temp)

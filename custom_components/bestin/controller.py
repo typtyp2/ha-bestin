@@ -10,10 +10,7 @@ from homeassistant.components.climate.const import (
     HVACMode,
 )
 from homeassistant.components.fan import SERVICE_SET_PERCENTAGE
-from homeassistant.components.light import (
-    COLOR_MODE_BRIGHTNESS,
-    COLOR_MODE_COLOR_TEMP,
-)
+from homeassistant.components.light import ColorMode
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.const import ATTR_STATE, WIND_SPEED
@@ -47,28 +44,28 @@ ENERGY_BYTE_RANGE = {
 class AsyncQueue:
     def __init__(self):
         self.queue = asyncio.Queue()
+        self._current = None
 
     async def put(self, item):
         """Function to put data into the queue"""
         await self.queue.put(item)
-    
+
     async def get(self):
-        """Function to get data from the queue (only retrieve, not delete)"""
+        """Peek at the current item without changing queue order"""
+        if self._current is not None:
+            return self._current
         if not self.queue.empty():
-            item = await self.queue.get()
-            await self.queue.put(item)
-            return item
+            self._current = await self.queue.get()
+            return self._current
         return None
-    
+
     async def delete(self):
-        """Function to delete data from the queue"""
-        if not self.queue.empty():
-            return await self.queue.get()
-        return None
-    
+        """Delete the current item (previously returned by get)"""
+        self._current = None
+
     async def size(self):
         """Function to return the size of the queue"""
-        return self.queue.qsize()
+        return self.queue.qsize() + (1 if self._current is not None else 0)
 
 
 class BestinController:
@@ -91,7 +88,7 @@ class BestinController:
         self.connection = connection
         self.add_device_callback = add_device_callback
         self.gateway_type: str = entry.data["gateway_mode"][0]
-        self.room_to_command: dict[bytes] = entry.data["gateway_mode"][1]
+        self.room_to_command: dict[int, str] = entry.data["gateway_mode"][1] or {}
         
         self.devices: dict[str, DeviceProfile] = {}
         self.queue = AsyncQueue()
@@ -100,6 +97,8 @@ class BestinController:
 
     async def start(self):
         """Start the controller tasks"""
+        LOGGER.info("BestinController.start: gateway_type=%s hub_id=%s", self.gateway_type, self.hub_id)
+        self.bootstrap_discovered_devices()
         self.tasks = [
             self.hass.loop.create_task(self.process_incoming_data()),
             self.hass.loop.create_task(self.process_queue_data())
@@ -152,9 +151,34 @@ class BestinController:
         return checksum == packet[-1]
 
     def get_devices_from_domain(self, domain: str) -> list:
-        """Get devices from a specific domain"""
-        entity_list = self.entity_groups.get(domain, [])
-        return [self.devices.get(uid, {}) for uid in entity_list]
+        """Get all discovered devices for a specific domain."""
+        return [
+            device
+            for device in self.devices.values()
+            if getattr(device, "domain", None) == domain
+        ]
+
+    def bootstrap_discovered_devices(self) -> None:
+        """Seed entities from packets already seen during gateway detection."""
+        for room_byte, packet_hex in self.room_to_command.items():
+            if not isinstance(packet_hex, str):
+                continue
+            try:
+                packet = bytes.fromhex(packet_hex)
+            except ValueError:
+                LOGGER.debug(
+                    "bootstrap_discovered_devices: skip invalid packet room=%s value=%s",
+                    room_byte,
+                    packet_hex,
+                )
+                continue
+
+            LOGGER.debug(
+                "bootstrap_discovered_devices: room=%s packet=%s",
+                room_byte,
+                packet.hex(),
+            )
+            self.handle_device_packet(packet)
 
     def make_light_packet(
         self, timestamp: int, room_id: int, pos_id: int, sub_type: str, value: bool | int
@@ -169,7 +193,7 @@ class BestinController:
             room_id_conv = 0x50 + room_id
             packet = self.make_common_packet(room_id_conv, 0x0A, 0x12, timestamp)
             packet[5] = onoff_value
-            packet[6] = 10 if pos_id == 4 else 1 << pos_id
+            packet[6] = 1 << pos_id
         elif self.gateway_type == "Gen2":
             room_id_conv = 0x30 + room_id
             packet = self.make_common_packet(room_id_conv, 0x0E, 0x21, timestamp)
@@ -182,7 +206,7 @@ class BestinController:
             ]
             if not isinstance(value, bool):
                 packet[8] = 0xFF
-                if sub_type == COLOR_MODE_BRIGHTNESS:
+                if sub_type == ColorMode.BRIGHTNESS:
                     packet[9] = value
                 else:
                     packet[10] = value
@@ -384,8 +408,23 @@ class BestinController:
             
             device_uid = device.unique_id
             device_info = device.info
+            LOGGER.debug(
+                "set_device: device_id=%s sub_id=%s platform=%s unique_id=%s state=%s",
+                device_id,
+                sub_id,
+                device_platform,
+                device_uid,
+                sub_state,
+            )
             if device_uid not in self.entity_groups.get(device_platform, []):
                 signal = PLATFORM_SIGNAL_MAP[device_platform]
+                LOGGER.debug(
+                    "set_device: dispatch new device signal=%s unique_id=%s device_type=%s room=%s",
+                    signal,
+                    device_uid,
+                    device_info.device_type,
+                    device_info.room,
+                )
                 self.add_device_callback(signal, device)
 
             if device_info.state != sub_state:
@@ -410,12 +449,20 @@ class BestinController:
         packet.extend(bytearray([0] * (length - 5)))
         return packet
 
-    def parse_thermostat(self, packet: bytearray) -> tuple[dict, int]:
+    def parse_thermostat(self, packet: bytearray) -> tuple[int | None, dict | None]:
         """Parse thermostat data from a packet"""
         room_id = packet[5] & 0x0F
         is_heating = bool(packet[6] & 0x01)
         target_temperature = (packet[7] & 0x3F) + (packet[7] & 0x40 > 0) * 0.5
         current_temperature = int.from_bytes(packet[8:10], byteorder="big") / 10.0
+
+        if not (0.0 <= current_temperature <= 50.0):
+            LOGGER.debug(
+                "parse_thermostat: invalid current_temperature=%.1f room=%d, skipping",
+                current_temperature, room_id,
+            )
+            return None, None
+
         hvac_mode = HVACMode.HEAT if is_heating else HVACMode.OFF
 
         thermostat_state = {
@@ -513,8 +560,8 @@ class BestinController:
             if brightness and color_temp:
                 state_gen2["light"][str(i)] = {
                     ATTR_STATE: packet[l_idx] == 0x01,
-                    COLOR_MODE_BRIGHTNESS: brightness,
-                    COLOR_MODE_COLOR_TEMP: color_temp,
+                    ColorMode.BRIGHTNESS: brightness,
+                    ColorMode.COLOR_TEMP: color_temp,
                 }
                 state_gen2["light"][f"dcvalue_{str(i)}"] = dc_value
             l_idx += 13
@@ -537,12 +584,23 @@ class BestinController:
         """Parse AIO state data from a packet"""
         state_aio = {"light": {}, "outlet": {}}
         room_id = packet[1] & 0x0F
+        light_count = packet[5]
+        light_mask = packet[6]
 
-        for i in range(packet[5]):
-            light_state = bool(packet[6] & (1 << i))
+        LOGGER.debug(
+            "AIO light packet parsed: room=%s count=%s mask=0x%02X packet=%s",
+            room_id,
+            light_count,
+            light_mask,
+            packet.hex(),
+        )
+
+        for i in range(light_count):
+            light_state = bool(light_mask & (1 << i))
             state_aio["light"][str(i)] = light_state
 
-        for i in range(2):
+        outlet_count = max(0, min(2, (len(packet) - 9) // 5))
+        for i in range(outlet_count):
             idx = 9 + 5 * i    # state
             idx2 = 10 + 5 * i  # consumption
 
@@ -619,19 +677,31 @@ class BestinController:
         """Handle a device packet"""
         packet_len = len(packet)
         header = packet[1]
-        command = packet[2] if packet_len == 10 else packet[3]
+        aio_short_packet = packet_len == 10 and header & 0xF0 == 0x50
+        command = packet[3] if aio_short_packet or packet_len != 10 else packet[2]
         room_id = device_state = device_id = None
         
-        if packet_len >= 20 or packet_len in [7, 8]:
+        if packet_len >= 20 or packet_len in [7, 8] or aio_short_packet:
             self.timestamp = packet[4]
         elif packet_len == 10:
             self.timestamp = packet[3]
 
-        if packet_len != 10 and command in [0x81, 0x82, 0x91, 0x92, 0xB2]:
+        if command in [0x81, 0x82, 0x91, 0x92, 0xB2]:
             if header == 0x28:
                 room_id, device_state = self.parse_thermostat(packet)
-                device_id = f"thermostat_{room_id}"
-                self.set_device(device_id, device_state)
+                if room_id is not None:
+                    device_id = f"thermostat_{room_id}"
+                    self.set_device(device_id, device_state)
+            elif self.gateway_type == "AIO" and aio_short_packet:
+                room_id, device_state = self.parse_state_aio(packet)
+                LOGGER.debug(
+                    "AIO short packet routed to sub-devices: room=%s devices=%s",
+                    room_id,
+                    list(device_state.keys()),
+                )
+                for device, state in device_state.items():
+                    device_id = f"{device}_{room_id}"
+                    self.set_device(device_id, state, is_sub=True)
             elif (
                 (self.gateway_type == "General" and packet_len == 30) or
                 (self.gateway_type == "AIO" and packet_len in [20, 22]) or
@@ -684,6 +754,7 @@ class BestinController:
 
     async def process_incoming_data(self):
         """Process incoming data"""
+        LOGGER.info("process_incoming_data: loop started")
         while True:
             if not self.is_alive:
                 await asyncio.sleep(5)
@@ -694,6 +765,7 @@ class BestinController:
                 if not received_data:
                     continue
 
+                LOGGER.debug("process_incoming_data: packet=%s", received_data.hex())
                 checksum_valid = self.verify_checksum(received_data)
                 self.log_packet_viewer(received_data, checksum_valid)
 

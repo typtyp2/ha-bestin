@@ -16,10 +16,7 @@ from homeassistant.components.climate.const import (
     ATTR_CURRENT_TEMPERATURE,
     HVACMode,
 )
-from homeassistant.components.light import (
-    COLOR_MODE_BRIGHTNESS,
-    COLOR_MODE_COLOR_TEMP,
-)
+from homeassistant.components.light import ColorMode
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
@@ -260,8 +257,8 @@ class CenterAPIv2:
                             unit_last = unit["unit"]
                             unit_state = {
                                 ATTR_STATE: unit["state"] == "on",
-                                COLOR_MODE_BRIGHTNESS: int(unit["dimming"]) if unit["dimming"] != "null" else None,
-                                COLOR_MODE_COLOR_TEMP: int(unit["color"]) if unit["color"] != "null" else None,
+                                ColorMode.BRIGHTNESS: int(unit["dimming"]) if unit["dimming"] != "null" else None,
+                                ColorMode.COLOR_TEMP: int(unit["color"]) if unit["color"] != "null" else None,
                             }
                         else:
                             unit_last = unit["unit"][-1]
@@ -419,9 +416,12 @@ class BestinCenterAPI(CenterAPIv2):
                 await self.request_feature_command(device_type, room_id, unit_id, value)
 
     def get_devices_from_domain(self, domain: str) -> list:
-        """Get devices for a specific domain."""
-        entity_list = self.entity_groups.get(domain, set())
-        return [self.devices.get(uid, {}) for uid in entity_list]
+        """Get all discovered devices for a specific domain."""
+        return [
+            device
+            for device in self.devices.values()
+            if getattr(device, "domain", None) == domain
+        ]
 
     def initial_device(self, device_id: str, sub_id: str | None, state: Any) -> dict:
         """Initialize a device with given parameters."""

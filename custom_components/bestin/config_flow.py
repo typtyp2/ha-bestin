@@ -8,12 +8,20 @@ import voluptuous as vol
 
 from homeassistant.core import callback
 from homeassistant.config_entries import (
-    ConfigFlow, 
+    ConfigFlow,
     ConfigEntry,
-    FlowResult,
     OptionsFlow,
-    SOURCE_IMPORT,
 )
+
+try:
+    from homeassistant.config_entries import SOURCE_IMPORT
+except ImportError:
+    SOURCE_IMPORT = "import"
+
+try:
+    from homeassistant.data_entry_flow import FlowResult
+except ImportError:
+    FlowResult = dict
 from homeassistant.const import (
     CONF_IP_ADDRESS,
     CONF_USERNAME,

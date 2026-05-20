@@ -168,7 +168,7 @@ class ConnectionManager:
                 packet += await recv_exactly(3 - len(packet))
                 
                 if (
-                    packet[1] not in [0x28, 0x31, 0x41, 0x42, 0x61, 0xD1]
+                    packet[1] not in [0x17, 0x28, 0x31, 0x41, 0x42, 0x61, 0xD1]
                     and packet[1] & 0xF0 != 0x50   # For AIO (0x51-0x55)
                     and packet[1] & 0x30 != 0x30   # For Gen2 (0x3F, 0x31-0x36)
                 ):
@@ -295,8 +295,8 @@ class BestinHub:
     async def determine_gateway_mode(self) -> None:
         """Determine the gateway mode."""
         chunk_storage: list = []
-        aio_data: dict = {}
-        gen2_data: dict = {}
+        aio_data: dict[int, str] = {}
+        gen2_data: dict[int, str] = {}
         try:
             while len(b''.join(chunk_storage)) < 1024:
                 received_data = await self.connection._receive_socket()
@@ -315,10 +315,14 @@ class BestinHub:
                     "Received chunk: length=%d, room_byte=%s, command_byte=%s, hex=%s",
                     chunk_length, hex(room_byte), hex(command_byte), chunk.hex()
                 )
-                if (chunk_length in [20, 22] and command_byte in [0x91, 0xB2]):
-                    aio_data[room_byte] = command_byte
+                if (
+                    room_byte & 0xF0 == 0x50
+                    and chunk_length in [10, 12, 20, 22]
+                    and command_byte in [0x91, 0x92, 0xB2]
+                ):
+                    aio_data[room_byte] = chunk.hex()
                 elif (chunk_length in [59, 72, 98, 150] and command_byte == 0x91):
-                    gen2_data[room_byte] = command_byte
+                    gen2_data[room_byte] = chunk.hex()
 
             if aio_data:
                 self.gateway_mode = ("AIO", aio_data)
@@ -356,20 +360,37 @@ class BestinHub:
         domain = device.domain
         unique_id = device.unique_id
         device_info = device.info
+        signal_name = self.async_signal_new_device(device_type)
         
         if (
             unique_id in self.entity_groups.get(domain, set()) or
             device_info.device_id in self.entity_to_id
         ):
+            LOGGER.debug(
+                "async_add_device_callback: skip signal=%s domain=%s unique_id=%s device_id=%s",
+                signal_name,
+                domain,
+                unique_id,
+                device_info.device_id,
+            )
             return
         
         args = []
         if device is not None and not isinstance(device, list):
             args.append([device])
 
+        LOGGER.debug(
+            "async_add_device_callback: send signal=%s domain=%s unique_id=%s name=%s room=%s",
+            signal_name,
+            domain,
+            unique_id,
+            device_info.name,
+            device_info.room,
+        )
+
         async_dispatcher_send(
             self.hass,
-            self.async_signal_new_device(device_type),
+            signal_name,
             *args,
         )
     
